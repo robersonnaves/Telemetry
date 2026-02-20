@@ -26,6 +26,7 @@ schema_config:
         prefix: index_
         period: 24h
 
+# Local block storage (filesystem + tsdb_shipper) for lightweight environments.
 storage_config:
   tsdb_shipper:
     active_index_directory: /loki/tsdb-index
