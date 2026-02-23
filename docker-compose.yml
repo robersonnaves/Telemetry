@@ -1,189 +1,209 @@
-services:
-  otel-collector:
-    container_name: telemetry-otel-collector
-    image: otel/opentelemetry-collector-contrib:latest
-    command: ["--config=/etc/config/otel-collector.yaml"]
-    volumes:
-      - ./config:/etc/config
-    ports:
-      - "4317:4317"
-      - "8889:8889"
-    networks:
-      - central
-      - telemetry
-
-  jaeger:
-    container_name: telemetry-jaeger
-    image: jaegertracing/all-in-one:latest
-    environment:
-      - COLLECTOR_OTLP_ENABLED=true
-    ports:
-      - "16686:16686"   # Jaeger UI
-      # OTLP gRPC/HTTP permanecem apenas dentro da rede Docker (evita conflito com collector em 4317)
-    networks:
-      - telemetry
-      - central
-
-  prometheus:
-    container_name: telemetry-prometheus
-    image: prom/prometheus:latest
-    restart: unless-stopped
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus'
-      - '--web.console.libraries=/etc/prometheus/console_libraries'
-      - '--web.console.templates=/etc/prometheus/consoles'
-      - '--storage.tsdb.retention.time=7d'
-      - '--web.enable-lifecycle'
-    ports:
-      - "9090:9090"
-    volumes:
-      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml
-      - prometheus-data:/prometheus
-    networks:
-      - telemetry
-      - central
-
-  loki:
-    container_name: telemetry-loki
-    image: grafana/loki:latest
-    restart: unless-stopped
-    command: -config.file=/etc/loki/loki.yml
-    ports:
-      - "3100:3100"
-      - "9096:9096"
-      - "4318:4318"
-    volumes:
-      - ./config/loki.yml:/etc/loki/loki.yml
-      - loki-data:/loki
-    networks:
-      - telemetry
-      - central
-
-  tempo:
-    container_name: telemetry-tempo
-    image: grafana/tempo:latest
-    restart: unless-stopped
-    command: ["-config.file=/etc/tempo/tempo.yml"]
-    ports:
-      - "3200:3200"   # Tempo API
-      - "3201:3100"   # Tempo distributor
-      - "14317:4317"  # OTLP gRPC
-      - "14318:4318"  # OTLP HTTP
-    volumes:
-      - ./config/tempo.yml:/etc/tempo/tempo.yml
-      - tempo-data:/var/tempo
-    networks:
-      - central
-      - telemetry
-
-  questdb:
-    container_name: telemetry-questdb
-    image: questdb/questdb:latest
-    restart: unless-stopped
-    ports:
-      - "9001:9000"   # Web Console
-      - "8812:8812"   # PostgreSQL wire protocol
-      - "9009:9009"   # InfluxDB line protocol (Prometheus remote write)
-      - "9003:9003"   # REST API / Metrics
-    volumes:
-      - questdb-data:/var/lib/questdb
-    environment:
-      - QDB_METRICS_ENABLED=TRUE  # Enable Prometheus metrics
-      - QDB_PG_USER=admin
-      - QDB_PG_PASSWORD=quest
-      - QDB_CAIRO_COMMIT_LAG=5000
-      - QDB_LINE_DEFAULT_PARTITION_BY=DAY
-      - QDB_LINE_TCP_BIND_TO=0.0.0.0:9009
-    networks:
-      - telemetry
-      - central
-    healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9000"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-
-  telegraf:
-    container_name: telemetry-telegraf
-    image: telegraf:latest
-    user: root
-    entrypoint: ["/bin/bash", "/scripts/wait-for-questdb.sh"]
-    environment:
-      - QUESTDB_HOST=questdb
-      - QUESTDB_ILP_PORT=9009
-    restart: unless-stopped
-    depends_on:
-      - questdb
-    volumes:
-      - ./config/telegraf.conf:/etc/telegraf/telegraf.conf:ro
-      - ./scripts/wait-for-questdb.sh:/scripts/wait-for-questdb.sh:ro
-    ports:
-      - "9201:9201"   # Prometheus remote_write receiver
-    networks:
-      - telemetry
-      - central
-    healthcheck:
-      test: ["CMD", "telegraf", "--version"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-
-  grafana:
-    container_name: telemetry-grafana
-    image: grafana/grafana:latest
-    restart: unless-stopped
-    ports:
-      - "3000:3000"
-    volumes:
-      - grafana-data:/var/lib/grafana
-      - ./config/grafana:/etc/grafana/provisioning
-    environment:
-      - GF_SECURITY_ADMIN_USER=admin
-      - GF_SECURITY_ADMIN_PASSWORD=admin
-      - GF_USERS_ALLOW_SIGN_UP=false    
-    networks:
-      - telemetry
-      - central
-
-  # Nota: Está rodando no container do host.
-  # cadvisor:
-  #   container_name: telemetry-cadvisor
-  #   image: gcr.io/cadvisor/cadvisor:latest
-  #   restart: unless-stopped
-  #   privileged: true
-  #   ports:
-  #     - "8080:8080"
-  #   volumes:
-  #     - /:/rootfs:ro
-  #     - /var/run:/var/run:ro
-  #     - /sys:/sys:ro
-  #     - /var/lib/containers:/var/lib/containers:ro
-  #     - /dev/disk/:/dev/disk:ro
-  #     - /var/run/docker.sock:/var/run/docker.sock:ro
-  #   command:
-  #     - --store_container_labels=false
-  #     - --housekeeping_interval=10s
-  #   healthcheck:
-  #     test: ["CMD", "curl", "-f", "http://localhost:8080/"]
-  #     interval: 30s
-  #     timeout: 10s
-  #     retries: 3
-  #     start_period: 30s
-  #   networks:
-  #     - telemetry
-
-volumes:
-  prometheus-data:
-  loki-data:
-  grafana-data:
-  tempo-data:
-  questdb-data:
+# Volumes de dados usam bind mounts em DATA_PATH (ex.: /mnt/data).
+# Antes de subir a stack, crie os diretórios no host, por exemplo:
+#   ./scripts/ensure-data-dirs.sh
+# Ou manualmente: mkdir -p /mnt/data/lgtm_grafana_data /mnt/data/lgtm_loki_data ...
 
 networks:
-  telemetry:
+  lgtm:
+    name: lgtm_network
     driver: bridge
-  central:
-    external: true
+
+volumes:
+  lgtm_grafana_data:
+    name: lgtm_grafana_data
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${DATA_PATH:-/mnt/data}/lgtm_grafana_data
+  lgtm_loki_data:
+    name: lgtm_loki_data
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${DATA_PATH:-/mnt/data}/lgtm_loki_data
+  lgtm_tempo_data:
+    name: lgtm_tempo_data
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${DATA_PATH:-/mnt/data}/lgtm_tempo_data
+  lgtm_mimir_data:
+    name: lgtm_mimir_data
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${DATA_PATH:-/mnt/data}/lgtm_mimir_data
+  lgtm_prometheus_data:
+    name: lgtm_prometheus_data
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${DATA_PATH:-/mnt/data}/lgtm_prometheus_data
+  lgtm_alloy_data:
+    name: lgtm_alloy_data
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${DATA_PATH:-/mnt/data}/lgtm_alloy_data
+
+services:
+  # Grafana - Visualização
+  grafana:
+    image: public.ecr.aws/bitnami/grafana:latest
+    user: root
+    container_name: lgtm_grafana
+    hostname: grafana
+    restart: unless-stopped
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+    volumes:
+      - lgtm_grafana_data:/opt/bitnami/grafana/data
+      - ./grafana/provisioning:/opt/bitnami/grafana/conf/provisioning
+    tmpfs:
+      - /opt/bitnami/grafana/tmp:mode=1777
+    networks:
+      - lgtm
+    depends_on:
+      - loki
+      - prometheus
+    labels:
+      - "com.grafana-lgtm.description=Grafana visualization and dashboards"
+
+  # Alloy - Unified Telemetry Collector
+  alloy:
+    image: public.ecr.aws/bitnami/grafana-alloy:latest
+    container_name: lgtm_alloy
+    hostname: alloy
+    restart: unless-stopped
+    user: root
+    ports:
+      - "12345:12345"   # Alloy UI
+      - "4317:4317"     # OTLP gRPC
+      - "4318:4318"     # OTLP HTTP
+      - "9411:9411"     # Zipkin
+      - "14250:14250"   # Jaeger gRPC
+      - "14268:14268"   # Jaeger HTTP
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+    volumes:
+      - lgtm_alloy_data:/var/lib/alloy
+      - ./alloy:/etc/alloy:ro
+      - /var/run/podman/podman.sock:/var/run/docker.sock:ro
+      - /var/log:/var/log:ro
+    networks:
+      - lgtm
+    depends_on:
+      - loki
+      - tempo
+      - prometheus
+    labels:
+      - "com.grafana-lgtm.description=Grafana Alloy unified telemetry collector"
+
+  # Loki - Logs
+  loki:
+    image: public.ecr.aws/bitnami/grafana-loki:latest
+    container_name: lgtm_loki
+    hostname: loki
+    restart: unless-stopped
+    user: root
+    ports:
+      - "${LOKI_PORT:-3100}:3100"
+    command: -config.file=/bitnami/grafana-loki/conf/loki-local-config.yaml
+    volumes:
+      - lgtm_loki_data:/bitnami/grafana-loki
+      - ./loki:/bitnami/grafana-loki/conf:ro
+    networks:
+      - lgtm
+    labels:
+      - "com.grafana-lgtm.description=Loki log aggregation system"
+
+  # Tempo - Traces
+  tempo:
+    image: public.ecr.aws/bitnami/grafana-tempo:latest
+    container_name: lgtm_tempo
+    hostname: tempo
+    restart: unless-stopped
+    user: root
+    ports:
+      - "${TEMPO_PORT:-3200}:3200"
+    command: -config.file=/bitnami/grafana-tempo/conf/tempo-local-config.yaml
+    volumes:
+      - lgtm_tempo_data:/bitnami/grafana-tempo
+      - ./tempo:/bitnami/grafana-tempo/conf:ro
+    networks:
+      - lgtm
+    labels:
+      - "com.grafana-lgtm.description=Tempo distributed tracing backend"
+
+  # Mimir - Metrics
+  mimir:
+    image: public.ecr.aws/bitnami/grafana-mimir:latest
+    container_name: lgtm_mimir
+    hostname: mimir
+    restart: unless-stopped
+    user: root
+    ports:
+      - "${MIMIR_PORT:-9009}:9009"
+    command: -config.file=/bitnami/grafana-mimir/conf/mimir-local-config.yaml
+    volumes:
+      - lgtm_mimir_data:/bitnami/grafana-mimir
+      - ./mimir:/bitnami/grafana-mimir/conf:ro
+    networks:
+      - lgtm
+    labels:
+      - "com.grafana-lgtm.description=Mimir horizontally scalable metrics storage"
+
+  # Prometheus - Coleta de métricas
+  prometheus:
+    image: public.ecr.aws/bitnami/prometheus:latest
+    container_name: lgtm_prometheus
+    hostname: prometheus
+    restart: unless-stopped
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    command:
+      - '--config.file=/opt/bitnami/prometheus/conf/prometheus.yml'
+      - '--storage.tsdb.path=/opt/bitnami/prometheus/data'
+      - '--web.console.libraries=/opt/bitnami/prometheus/conf/console_libraries'
+      - '--web.console.templates=/opt/bitnami/prometheus/conf/consoles'
+      - '--web.enable-remote-write-receiver'
+    volumes:
+      - lgtm_prometheus_data:/opt/bitnami/prometheus/data
+      - ./prometheus/prometheus.yml:/opt/bitnami/prometheus/conf/prometheus.yml:ro
+    networks:
+      - lgtm
+    labels:
+      - "com.grafana-lgtm.description=Prometheus metrics collection and storage"
+
+  # Node Exporter - Métricas do host
+  node-exporter:
+    image: public.ecr.aws/bitnami/node-exporter:latest
+    container_name: lgtm_node_exporter
+    hostname: node-exporter
+    restart: unless-stopped
+    ports:
+      - "9100:9100"
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    networks:
+      - lgtm
+    labels:
+      - "com.grafana-lgtm.description=Node Exporter for host metrics"
